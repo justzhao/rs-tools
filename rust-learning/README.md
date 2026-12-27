@@ -11,10 +11,14 @@
 ```bash
 cd 01-mini-grep
 cargo run -- 'Rust' example.txt
-cargo run -- -i 'rust|hello' example.txt
+cargo run -- '切片' example.txt
+cargo run -- -i 'rust' example.txt
+cargo run -- -E -i 'rust|hello' example.txt
 ```
 
-逐行搜索一个或多个 UTF-8 文件，输出文件名、行号、匹配内容。`-i` 忽略大小写。
+逐行搜索一个或多个 UTF-8 文件，输出文件名、行号、匹配内容。默认使用 `find_literal` 手写字符串匹配，`-i` 忽略大小写（普通模式对字符串做小写转换），`-E` 使用正则表达式。
+
+重点阅读 `find_literal`：`char_indices()` 找出 UTF-8 字符的起始字节，`line.get(start..end)` 从原字符串借用 `&str`，比较候选切片与搜索词。匹配成功时返回的 `Option<&str>` 仍借用原字符串。
 
 练习：支持递归搜索和 `-n` 参数。
 
