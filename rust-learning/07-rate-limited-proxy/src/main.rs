@@ -260,6 +260,25 @@ fn bad_gateway(error: impl std::fmt::Display) -> (StatusCode, &'static str) {
 }
 
 impl AppState {
+    fn new(url: &Url) -> Result<Self, Box<dyn std::error::Error>> {
+        if !matches!(url.scheme(), "http" | "https")
+            || url.host().is_none()
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err("上游地址须为 HTTP(S) origin，例如 http://127.0.0.1:9000".into());
+        }
+        Ok(Self {
+            upstream: Upstream::new(url)?,
+            tenants: Mutex::new(HashMap::new()),
+            breaker: Mutex::new(CircuitBreaker::new()),
+            permits: Semaphore::new(MAX_IN_FLIGHT),
+        })
+    }
+
     fn allow_tenant(&self, tenant: &str) -> bool {
         let now = Instant::now();
         let mut tenants = self.tenants.lock().unwrap();
@@ -295,23 +314,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let url = Url::parse(&upstream)?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host().is_none()
-        || url.path() != "/"
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return Err("上游地址须为 HTTP(S) origin，例如 http://127.0.0.1:9000".into());
-    }
-
-    let state = Arc::new(AppState {
-        upstream: Upstream::new(&url)?,
-        tenants: Mutex::new(HashMap::new()),
-        breaker: Mutex::new(CircuitBreaker::new()),
-        permits: Semaphore::new(MAX_IN_FLIGHT),
-    });
+    let state = Arc::new(AppState::new(&url)?);
     let listener = TcpListener::bind(&address).await?;
     println!("proxy http://{address} -> {url}");
     axum::serve(listener, Router::new().fallback(proxy).with_state(state)).await?;
@@ -468,4 +471,120 @@ async fn demo(request: Request) -> Response {
     }
     let message = format!("upstream: {} {}\n", request.method(), request.uri());
     (StatusCode::OK, message).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn get(client: &Client, base: &str, path: &str, tenant: &str) -> (StatusCode, String) {
+        let response = client
+            .get(format!("{base}{path}"))
+            .header("x-tenant-id", tenant)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = response.text().await.unwrap();
+        println!("{tenant} {path} -> {status}: {}", body.trim());
+        (status, body)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn demo_proxy() {
+        // 两个真实 HTTP 服务都使用系统分配的端口，避免和正在运行的 main 冲突。
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}", upstream.local_addr().unwrap())).unwrap();
+        let upstream_task = tokio::spawn(async move {
+            axum::serve(upstream, Router::new().fallback(demo))
+                .await
+                .unwrap();
+        });
+
+        let state = Arc::new(AppState::new(&url).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let router = Router::new().fallback(proxy).with_state(Arc::clone(&state));
+        let proxy_task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(6))
+            .build()
+            .unwrap();
+
+        // 同一个连接可被后续请求复用，每个租户有各自的限流窗口。
+        for _ in 0..REQUESTS_PER_WINDOW {
+            let (status, body) = get(&client, &base, "/hello", "alice").await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(body, "upstream: GET /hello\n");
+        }
+        assert_eq!(
+            get(&client, &base, "/", "alice").await.0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(get(&client, &base, "/", "bob").await.0, StatusCode::OK);
+        if let Upstream::Http(pool) = &state.upstream {
+            assert_eq!(pool.idle.lock().unwrap().len(), 1);
+        }
+
+        // 先占满信号量，稳定模拟所有连接都在忙，再发送实际代理请求。
+        let permits = state
+            .permits
+            .acquire_many(MAX_IN_FLIGHT as u32)
+            .await
+            .unwrap();
+        assert_eq!(
+            get(&client, &base, "/", "busy").await,
+            (StatusCode::SERVICE_UNAVAILABLE, "proxy busy".into())
+        );
+        drop(permits);
+
+        assert_eq!(
+            get(&client, &base, "/slow", "timeout").await.0,
+            StatusCode::GATEWAY_TIMEOUT
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                get(&client, &base, "/fail", "failure").await.0,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        assert_eq!(
+            get(&client, &base, "/", "probe").await,
+            (StatusCode::SERVICE_UNAVAILABLE, "circuit open".into())
+        );
+        assert!(matches!(
+            state.breaker.lock().unwrap().state,
+            CircuitState::Open { .. }
+        ));
+
+        proxy_task.abort();
+        upstream_task.abort();
+    }
+
+    #[test]
+    fn demo_circuit_breaker() {
+        let mut breaker = CircuitBreaker::new();
+        for _ in 0..3 {
+            let generation = breaker.admit().unwrap();
+            breaker.record(generation, true);
+        }
+        assert!(breaker.admit().is_none());
+
+        // 直接令冷却时间到期，测试无需等待十秒钟。
+        breaker.state = CircuitState::Open {
+            until: Instant::now(),
+        };
+        let probe = breaker.admit().unwrap();
+        assert!(matches!(breaker.state, CircuitState::HalfOpen { .. }));
+        assert!(breaker.admit().is_none());
+        breaker.record(probe, false);
+        assert!(matches!(
+            breaker.state,
+            CircuitState::Closed { failures: 0 }
+        ));
+        assert!(breaker.admit().is_some());
+    }
 }

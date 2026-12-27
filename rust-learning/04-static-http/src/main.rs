@@ -7,15 +7,15 @@ use std::path::{Component, Path};
 use std::thread;
 use std::time::Duration;
 
+const PUBLIC_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/public");
+
 fn main() -> io::Result<()> {
     let mut args = env::args().skip(1).peekable();
     let buffered = args.peek().is_some_and(|arg| arg == "--buffered");
     if buffered {
         args.next();
     }
-    let root = args
-        .next()
-        .unwrap_or_else(|| format!("{}/public", env!("CARGO_MANIFEST_DIR")));
+    let root = args.next().unwrap_or_else(|| PUBLIC_DIR.to_owned());
     let address = args.next().unwrap_or_else(|| "127.0.0.1:8080".to_string());
     let root = fs::canonicalize(root)?;
     if !root.is_dir() {
@@ -290,4 +290,58 @@ fn error_response(stream: &mut TcpStream, status: &str, head: bool) -> io::Resul
         stream.write_all(status.as_bytes())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(chunks: &[&[u8]], buffered: bool) -> Vec<u8> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let root = fs::canonicalize(PUBLIC_DIR).unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle(stream, &root, buffered).unwrap();
+        });
+
+        // 模拟 TCP 分段到达的 HTTP 请求。
+        for chunk in chunks {
+            client.write_all(chunk).unwrap();
+        }
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        server.join().unwrap();
+        response
+    }
+
+    #[test]
+    fn demo_static_http() {
+        let chunks: &[&[u8]] = &[b"GET / HTTP/1.1\r\nHo", b"st: localhost\r\n\r\n"];
+        let expected_body = fs::read(Path::new(PUBLIC_DIR).join("index.html")).unwrap();
+        for buffered in [false, true] {
+            let response = request(chunks, buffered);
+            let end = response
+                .windows(4)
+                .position(|bytes| bytes == b"\r\n\r\n")
+                .unwrap();
+            let header = std::str::from_utf8(&response[..end]).unwrap();
+            println!("{header}");
+            assert!(header.starts_with("HTTP/1.1 200 OK"));
+            assert_eq!(&response[end + 4..], expected_body);
+        }
+
+        let response = request(&[b"HEAD / HTTP/1.1\r\nHost: localhost\r\n\r\n"], false);
+        assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert!(response.ends_with(b"\r\n\r\n"));
+        let response = request(
+            &[b"GET /missing.html HTTP/1.1\r\nHost: localhost\r\n\r\n"],
+            false,
+        );
+        assert!(response.starts_with(b"HTTP/1.1 404 Not Found"));
+        assert!(parse_request(b"GET / HTTP/1.1").is_err());
+    }
 }

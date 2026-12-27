@@ -14,9 +14,10 @@ struct Link {
 }
 
 type CheckResult = Result<bool, Box<dyn std::error::Error + Send + Sync>>;
+const EXAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples");
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let root = env::args().nth(1).unwrap_or_else(|| ".".to_owned());
+    let root = env::args().nth(1).unwrap_or_else(|| EXAMPLES.to_owned());
     let mut links = Vec::new();
     let mut errors = scan_files(Path::new(&root), &mut links);
 
@@ -152,5 +153,60 @@ fn check_link(link: &Link, client: &Client) -> CheckResult {
         Err(error) => {
             Err(io::Error::new(error.kind(), format!("{}: {error}", path.display())).into())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn demo_link_checker() {
+        let mut links = Vec::new();
+        assert_eq!(scan_files(Path::new(EXAMPLES), &mut links), 0);
+        assert_eq!(links.len(), 3);
+        let client = Client::builder()
+            .timeout(Duration::from_secs(3))
+            .no_proxy()
+            .build()
+            .unwrap();
+        // 示例中有一个明确的死链，另一个有效链接及一个跳过的锚点。
+        assert_eq!(check_concurrently(&links, &client), 1);
+    }
+
+    #[test]
+    fn demo_http_link() {
+        // 在系统分配的临时端口启动一个最小 HTTP 后端，测试不依赖互联网。
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = format!("http://{}/", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+        let client = Client::builder()
+            .timeout(Duration::from_secs(3))
+            .no_proxy()
+            .build()
+            .unwrap();
+        let link = Link {
+            source: PathBuf::from("demo.md"),
+            target,
+        };
+        assert_eq!(check_concurrently(&[link], &client), 0);
+        server.join().unwrap();
     }
 }

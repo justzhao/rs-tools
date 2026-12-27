@@ -3,6 +3,8 @@ use std::env;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 
+const EXAMPLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/example.txt");
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args().skip(1).peekable();
     let mut ignore_case = false;
@@ -19,13 +21,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         args.next();
     }
-    let Some(pattern) = args.next() else {
-        println!("用法: cargo run -- [-i] [-E] <搜索词> <文件>...");
-        return Ok(());
-    };
-    let files: Vec<_> = args.collect();
+    // IDE 直接运行 main 时，使用内置文件和搜索词。
+    let pattern = args.next().unwrap_or_else(|| "Rust".to_owned());
+    let mut files: Vec<_> = args.collect();
     if files.is_empty() {
-        return Err("请指定至少一个文本文件".into());
+        files.push(EXAMPLE.to_owned());
     }
 
     // 只有 -E 模式才使用正则库，并且只编译一次正则表达式。
@@ -56,8 +56,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn search(path: &str, pattern: &str, ignore_case: bool, regex: Option<&Regex>) -> io::Result<()> {
+fn search(
+    path: &str,
+    pattern: &str,
+    ignore_case: bool,
+    regex: Option<&Regex>,
+) -> io::Result<usize> {
     let reader = BufReader::new(File::open(path)?);
+    let mut count = 0;
     // 逐行读取，只保留当前行。enumerate 给出从 0 开始的行号。
     for (index, line) in reader.lines().enumerate() {
         let line = line?;
@@ -68,9 +74,10 @@ fn search(path: &str, pattern: &str, ignore_case: bool, regex: Option<&Regex>) -
         };
         if matched {
             println!("{path}:{}:{line}", index + 1);
+            count += 1;
         }
     }
-    Ok(())
+    Ok(count)
 }
 
 // 返回借用自 line 的匹配片段，而不是创建一个新的 String。
@@ -93,4 +100,27 @@ fn find_literal<'a>(line: &'a str, pattern: &str) -> Option<&'a str> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 在 IDE 中点击 Run Test，直接执行真实文件搜索及字符串切片。
+    #[test]
+    fn demo_grep() {
+        assert_eq!(find_literal("你好Rust", "Rust"), Some("Rust"));
+        assert_eq!(find_literal("中a文", "a"), Some("a"));
+        assert_eq!(find_literal("中文", ""), Some(""));
+        assert_eq!(find_literal("中文", "不存在"), None);
+
+        assert_eq!(search(EXAMPLE, "Rust", false, None).unwrap(), 2);
+        assert_eq!(search(EXAMPLE, "切片", false, None).unwrap(), 1);
+        assert_eq!(search(EXAMPLE, "rust", true, None).unwrap(), 3);
+        let regex = RegexBuilder::new("rust|hello")
+            .case_insensitive(true)
+            .build()
+            .unwrap();
+        assert_eq!(search(EXAMPLE, "", false, Some(&regex)).unwrap(), 4);
+    }
 }

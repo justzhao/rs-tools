@@ -263,3 +263,58 @@ fn execute(args: &[Vec<u8>], data: &mut HashMap<Vec<u8>, Entry>) -> Reply {
         _ => Reply::Error("unknown command"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exchange(client: &mut BufReader<TcpStream>, request: &[u8], expected: &[u8]) {
+        client.get_mut().write_all(request).unwrap();
+        let mut actual = vec![0; expected.len()];
+        client.read_exact(&mut actual).unwrap();
+        println!("RESP: {:?}", String::from_utf8_lossy(&actual));
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn demo_ttl_cache() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let cache = Cache::default();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle(stream, cache).unwrap();
+        });
+        let mut client = BufReader::new(client);
+
+        exchange(&mut client, b"*1\r\n$4\r\nPING\r\n", b"+PONG\r\n");
+        exchange(
+            &mut client,
+            b"*5\r\n$3\r\nSET\r\n$4\r\nname\r\n$4\r\nRust\r\n$2\r\nEX\r\n$1\r\n1\r\n",
+            b"+OK\r\n",
+        );
+        exchange(
+            &mut client,
+            b"*2\r\n$3\r\nGET\r\n$4\r\nname\r\n",
+            b"$4\r\nRust\r\n",
+        );
+
+        // 真实等待 TTL 到期，再验证 GET 与 TTL 的 RESP 空值/整数编码。
+        thread::sleep(Duration::from_millis(1100));
+        exchange(
+            &mut client,
+            b"*2\r\n$3\r\nGET\r\n$4\r\nname\r\n",
+            b"$-1\r\n",
+        );
+        exchange(
+            &mut client,
+            b"*2\r\n$3\r\nTTL\r\n$4\r\nname\r\n",
+            b":-2\r\n",
+        );
+        exchange(&mut client, b"*1\r\n$4\r\nQUIT\r\n", b"+OK\r\n");
+        server.join().unwrap();
+    }
+}

@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use walkdir::WalkDir;
 
+const EXAMPLE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 struct Stats {
     bytes: u64,
@@ -30,22 +32,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if compare {
         args.next();
     }
-    let root = args.next().unwrap_or_else(|| ".".to_owned());
-    let mut paths = Vec::new();
-    let mut scan_errors = 0;
+    let root = args.next().unwrap_or_else(|| EXAMPLE_DIR.to_owned());
     let scan_start = Instant::now();
-
-    // 不跟随符号链接，避免目录环。
-    for entry in WalkDir::new(&root) {
-        match entry {
-            Ok(entry) if entry.file_type().is_file() => paths.push(entry.into_path()),
-            Ok(_) => {}
-            Err(error) => {
-                eprintln!("{error}");
-                scan_errors += 1;
-            }
-        }
-    }
+    let (paths, scan_errors) = collect_paths(Path::new(&root));
 
     println!("目录遍历耗时: {:?}", scan_start.elapsed());
     let (stats, read_failed) = if compare {
@@ -73,6 +62,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+fn collect_paths(root: &Path) -> (Vec<PathBuf>, u64) {
+    let mut paths = Vec::new();
+    let mut scan_errors = 0;
+    // 不跟随符号链接，避免目录环。
+    for entry in WalkDir::new(root) {
+        match entry {
+            Ok(entry) if entry.file_type().is_file() => paths.push(entry.into_path()),
+            Ok(_) => {}
+            Err(error) => {
+                eprintln!("{error}");
+                scan_errors += 1;
+            }
+        }
+    }
+    (paths, scan_errors)
 }
 
 fn summarize(
@@ -142,4 +148,34 @@ fn human_size(bytes: u64) -> String {
         unit += 1;
     }
     format!("{size:.2} {}", units[unit])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demo_dir_size() {
+        // 临时目录在测试结束后自动清理，文件内容和长度完全可控。
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), b"hello").unwrap();
+        fs::create_dir(dir.path().join("nested")).unwrap();
+        fs::write(dir.path().join("nested/b.txt"), b"rust").unwrap();
+
+        let (paths, errors) = collect_paths(dir.path());
+        assert_eq!(errors, 0);
+        let (serial, serial_time) = summarize(&paths, false).unwrap();
+        let (parallel, parallel_time) = summarize(&paths, true).unwrap();
+        assert_eq!(serial, parallel);
+        assert_eq!(
+            parallel,
+            Stats {
+                bytes: 9,
+                files: 2,
+                errors: 0
+            }
+        );
+        println!("串行: {serial_time:?}，并行: {parallel_time:?}");
+        print_stats(dir.path().to_str().unwrap(), parallel, errors);
+    }
 }

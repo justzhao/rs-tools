@@ -296,3 +296,55 @@ fn main() -> Result<()> {
     // 少量数据留在 WAL 中，便于下次启动观察恢复过程。
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demo_lsm() {
+        let dir = tempfile::tempdir().unwrap();
+        // 作用域结束后 Engine 被释放，相当于退出进程并关闭数据文件。
+        {
+            let mut engine = Engine::open(dir.path()).unwrap();
+            for (key, value) in [("b", "2"), ("a", "1"), ("d", "4"), ("c", "3")] {
+                engine.put(key.to_owned(), Some(value.to_owned())).unwrap();
+            }
+            assert_eq!(engine.sstables.len(), 1);
+            engine.put("a".to_owned(), Some("new".to_owned())).unwrap();
+            engine.put("b".to_owned(), None).unwrap();
+            assert_eq!(engine.mem.len(), 2);
+            println!(
+                "WAL: {}",
+                fs::read_to_string(dir.path().join("wal.log")).unwrap()
+            );
+        }
+
+        // 重新打开时，从 WAL 恢复未 flush 的更新和删除。
+        {
+            let mut engine = Engine::open(dir.path()).unwrap();
+            assert_eq!(engine.get("a").unwrap().as_deref(), Some("new"));
+            assert_eq!(engine.get("b").unwrap(), None);
+            engine.flush().unwrap();
+            engine
+                .put("a".to_owned(), Some("latest".to_owned()))
+                .unwrap();
+            engine.flush().unwrap(); // 第三个 SSTable 触发 compaction
+            assert_eq!(engine.sstables.len(), 1);
+            let merged = fs::read_to_string(&engine.sstables[0].1).unwrap();
+            println!("归并后的 SSTable:\n{merged}");
+            let rows: Vec<Row> = merged
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(rows[0], ("a".to_owned(), Some("latest".to_owned())));
+            assert_eq!(rows[1], ("b".to_owned(), None));
+        }
+
+        let engine = Engine::open(dir.path()).unwrap();
+        assert_eq!(engine.get("a").unwrap().as_deref(), Some("latest"));
+        assert_eq!(engine.get("b").unwrap(), None);
+        assert_eq!(engine.get("c").unwrap().as_deref(), Some("3"));
+        assert_eq!(engine.get("d").unwrap().as_deref(), Some("4"));
+    }
+}
