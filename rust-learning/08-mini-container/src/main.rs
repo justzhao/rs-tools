@@ -1,3 +1,16 @@
+//! # 08 Linux 容器隔离原型（mini-container）
+//!
+//! 学习要点
+//! - 条件编译：cfg(target_os = "linux") 让内核相关代码只在 Linux 编译。
+//! - FFI 与 unsafe：通过 libc 调用 Linux 系统调用，用 CString 和原始指针传递参数。
+//! - Namespace：unshare 创建独立 UTS、PID、mount、IPC 空间，新的子进程成为 PID 1。
+//! - 挂载隔离：将挂载传播设为 private，并在子进程中重新挂载 procfs。
+//! - Cgroup v2：memory.max、pids.max 配置资源限制，写入 cgroup.procs 加入控制组。
+//! - 进程与资源管理：Command::pre_exec 在执行用户命令前完成隔离，Drop 尝试清理控制组。
+//!
+//! 建议阅读顺序：linux::run → Cgroup::create → unshare → pre_exec → Cgroup::drop。
+//! tests/demo.rs 中的 demo_container 通过子进程验证，真实隔离需要有相应权限的 Linux。
+
 #[cfg(not(target_os = "linux"))]
 fn main() {
     println!("本项目需要 Linux 的 namespace 和 cgroup v2。");

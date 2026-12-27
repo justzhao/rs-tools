@@ -1,3 +1,16 @@
+//! # 04 HTTP/1.1 静态文件服务器（static-http）
+//!
+//! 学习要点
+//! - TCP 字节流：TcpListener 接受连接，read 可能只收到部分数据，需要累积到 CRLF CRLF。
+//! - 协议解析：parse_request 用借用自接收缓冲区的 &str 解析方法、路径、版本和请求头。
+//! - 响应组成：手写状态行、Content-Type、Content-Length 和 Connection，HEAD 只返回头部。
+//! - 文件路径：百分号解码、路径组件与 canonicalize 用于避免读取站点根目录之外的文件。
+//! - 文件传输：read/write_all 经用户态缓冲区传输，Linux/macOS sendfile 在内核中发送文件。
+//! - 线程和 I/O：每个连接独立处理，考虑部分写入、文件截断及读取超时。
+//!
+//! 建议阅读顺序：handle → parse_request → send_buffered → send_file。
+//! 运行 demo_static_http，比较两种传输方式，并单步查看实际 HTTP 请求和响应字节。
+
 use percent_encoding::percent_decode_str;
 use std::env;
 use std::fs::{self, File};

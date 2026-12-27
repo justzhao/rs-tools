@@ -1,3 +1,16 @@
+//! # 06 LSM-Tree 持久化 KV 引擎（mini-lsm）
+//!
+//! 学习要点
+//! - WAL：put 按追加日志、sync_data、更新内存的顺序执行，重启时 open 重放完整记录。
+//! - MemTable：使用 BTreeMap 保存有序键值，None 表示删除标记（tombstone）。
+//! - SSTable：达到阈值后 flush，将内存数据写入不可变的有序表，再清理 WAL。
+//! - 可靠落盘：临时文件写入、同步、原子重命名，确保新表完整后才删除旧数据。
+//! - 多路归并：TableCursor 每次保存一条记录，merge_tables 选择最小键并保留最新版本。
+//! - Rust 资源管理：File、BufReader、Result、文件锁和作用域共同管理存储资源。
+//!
+//! 建议阅读顺序：Engine::open → put/get → flush → write_table → merge_tables。
+//! 运行 demo_lsm，观察 WAL 文件、重启恢复及归并后保留的最新值和删除标记。
+
 use fs2::FileExt;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};

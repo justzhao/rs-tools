@@ -1,3 +1,15 @@
+//! # 01 文本搜索（mini-grep）
+//!
+//! 学习要点
+//! - 所有权与借用：String 拥有字符串数据，&str 借用其中的 UTF-8 字节。
+//! - 字符串切片：char_indices 给出字符起始字节下标，get(start..end) 安全地获取切片。
+//! - 生命周期：find_literal 返回的 &'a str 借用自 line，匹配时无需复制字符串。
+//! - 迭代器：peekable 解析参数，BufRead::lines 与 enumerate 逐行读取并编号。
+//! - 正则匹配：默认手写普通搜索，-E 模式通过 RegexBuilder 编译正则一次并重复匹配。
+//!
+//! 建议阅读顺序：main → search → find_literal → demo_grep。
+//! 在 demo_grep 中打断点，观察中文字符的字节长度及每次候选切片。
+
 use regex::{Regex, RegexBuilder};
 use std::env;
 use std::fs::File;

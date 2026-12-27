@@ -1,3 +1,16 @@
+//! # 07 多租户异步 HTTP 反向代理（rate-limited-proxy）
+//!
+//! 学习要点
+//! - Tokio 异步：async/await、TcpListener、TcpStream 和 spawn 驱动并发网络任务。
+//! - 手写 HTTP 连接池：checkout 取空闲连接或建立 TCP，读完响应后 checkin 归还连接。
+//! - 共享状态：Arc 共享 AppState，Mutex 保护短时数据访问，并在 await 前释放锁。
+//! - 限流与背压：每租户固定窗口计数，Semaphore 控制并发，等待超时后返回 503。
+//! - 超时与熔断：timeout 限制整次上游操作，Closed/Open/HalfOpen 管理失败及单次试探。
+//! - 反向代理：转发请求方法、路径、请求体和响应，过滤只适用于当前连接的 HTTP 头。
+//!
+//! 建议阅读顺序：proxy → AppState::allow_tenant → HttpPool → CircuitBreaker。
+//! 运行 demo_proxy 和 demo_circuit_breaker，观察连接复用日志、429、503、504 及状态转换。
+
 use axum::body::{to_bytes, Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};

@@ -1,3 +1,16 @@
+//! # 03 多线程目录大小统计（dir-size）
+//!
+//! 学习要点
+//! - 文件元数据：遍历目录收集 PathBuf，再通过 metadata.len 读取文件逻辑字节数。
+//! - 数据并行：Rayon 的 par_iter 将独立文件的统计任务分配给工作线程。
+//! - map、fold、reduce：使用相同的 Stats::merge，比较串行累加与并行局部结果合并。
+//! - 并行归约：merge 满足结合律，初始值 Stats::default 是合并的单位元。
+//! - 共享进度：多个线程可以安全地更新同一个 ProgressBar，观察任务完成情况。
+//! - 性能测量：Instant 分别测量扫描、串行统计及并行统计耗时。
+//!
+//! 建议阅读顺序：collect_paths → file_stats → Stats::merge → summarize。
+//! 运行 demo_dir_size，对照串行、并行的执行时间与最终统计结果。
+
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
 use std::env;

@@ -1,3 +1,16 @@
+//! # 05 带 TTL 的 RESP 内存缓存（ttl-cache）
+//!
+//! 学习要点
+//! - 二进制协议：read_command 手写 RESP 数组及 Bulk String 的长度解析，按字节读取内容。
+//! - 枚举与模式匹配：Reply 表示四类响应，write_to 将类型化结果编码为 RESP 字节。
+//! - 共享所有权：Arc 让连接线程和清理线程共享缓存，Mutex 保护 HashMap 的读写。
+//! - 锁的生命周期：MutexGuard 在作用域结束时释放，随后才进行网络响应写入。
+//! - TTL：使用单调时钟 Instant 保存过期时间，get_live 惰性删除，后台线程主动清理。
+//! - 借用与所有权：缓存返回拥有所有权的 Vec<u8>，响应可以在释放锁后继续使用。
+//!
+//! 建议阅读顺序：read_command → execute → get_live → Reply::write_to → handle。
+//! 运行 demo_ttl_cache，观察 SET、GET、TTL 及过期后的空值响应。
+
 use std::collections::HashMap;
 use std::env;
 use std::io::{self, BufRead, BufReader, Read, Write};

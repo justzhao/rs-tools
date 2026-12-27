@@ -1,3 +1,16 @@
+//! # 02 Markdown 死链检查（link-checker）
+//!
+//! 学习要点
+//! - 文件系统遍历：用 Vec<PathBuf> 作为 DFS 栈，read_dir 获取子项，跳过符号链接。
+//! - 路径与借用：Path 是借用的路径，PathBuf 拥有路径，join 解析相对链接。
+//! - 错误传播：Result 与 ? 将当前任务的错误交给调用者，由外层继续处理其他任务。
+//! - 并发调度：thread::scope 允许工作线程借用任务，AtomicUsize 为线程分配唯一索引。
+//! - 线程通信：mpsc 多个发送端汇集检查结果，发送端全部释放后接收循环结束。
+//! - 网络请求：复用 HTTP Client，设置请求超时，依据响应状态码判断链接有效性。
+//!
+//! 建议阅读顺序：scan_files → visit_path → check_concurrently → check_link。
+//! 运行 demo_link_checker 和 demo_http_link，观察正常链接、死链和请求完成顺序。
+
 use percent_encoding::percent_decode_str;
 use pulldown_cmark::{Event, Parser, Tag};
 use reqwest::blocking::Client;
