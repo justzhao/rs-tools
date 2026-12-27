@@ -112,7 +112,14 @@ impl Engine {
 
     fn flush(&mut self) -> Result<()> {
         if !self.mem.is_empty() {
-            let (id, path) = self.write_table(&self.mem)?;
+            let (id, path) = self.write_table(|file| {
+                // BTreeMap 本身按 key 排序，写出的 SSTable 天然有序。
+                for (key, value) in &self.mem {
+                    serde_json::to_writer(&mut *file, &(key, value))?;
+                    file.write_all(b"\n")?;
+                }
+                Ok(())
+            })?;
             self.sstables.push((id, path));
             self.next_id += 1;
             // SSTable 完整落盘后才能清理 WAL。
@@ -127,17 +134,17 @@ impl Engine {
         Ok(())
     }
 
-    fn write_table(&self, rows: &MemTable) -> Result<(u64, PathBuf)> {
+    // 统一 SSTable 的落盘顺序，写入数据可以来自 MemTable，也可以来自归并流。
+    fn write_table(
+        &self,
+        write_rows: impl FnOnce(&mut File) -> Result<()>,
+    ) -> Result<(u64, PathBuf)> {
         let id = self.next_id;
         let path = self.dir.join(format!("{id:020}.sst"));
         let temp = self.dir.join(format!("{id:020}.tmp"));
         let mut file = File::create(&temp)?;
 
-        // BTreeMap 本身按 key 排序，写出的 SSTable 天然有序。
-        for (key, value) in rows {
-            serde_json::to_writer(&mut file, &(key, value))?;
-            file.write_all(b"\n")?;
-        }
+        write_rows(&mut file)?;
         file.sync_all()?;
         fs::rename(temp, &path)?;
         sync_dir(&self.dir)?;
@@ -148,15 +155,7 @@ impl Engine {
         if self.sstables.len() < 2 {
             return Ok(());
         }
-        let mut merged = MemTable::new();
-        // 从旧到新覆盖同名 key，保留删除标记以支持崩溃恢复。
-        for (_, path) in &self.sstables {
-            for line in BufReader::new(File::open(path)?).lines() {
-                let (key, value): Row = serde_json::from_str(&line?)?;
-                merged.insert(key, value);
-            }
-        }
-        let new_table = self.write_table(&merged)?;
+        let new_table = self.write_table(|file| merge_tables(&self.sstables, file))?;
         self.next_id += 1;
         // 新表先落盘，再删除旧表；中途终止仍能读取最新版本。
         for (_, path) in &self.sstables {
@@ -167,6 +166,67 @@ impl Engine {
         println!("compacted SSTables");
         Ok(())
     }
+}
+
+// 每个 SSTable 游标只保留当前一条记录，合并时无需把全部表加载到内存。
+struct TableCursor {
+    reader: BufReader<File>,
+    current: Option<Row>,
+}
+
+impl TableCursor {
+    fn open(path: &Path) -> Result<Self> {
+        let mut cursor = Self {
+            reader: BufReader::new(File::open(path)?),
+            current: None,
+        };
+        cursor.advance()?;
+        Ok(cursor)
+    }
+
+    fn advance(&mut self) -> Result<()> {
+        let mut line = String::new();
+        self.current = if self.reader.read_line(&mut line)? == 0 {
+            None
+        } else {
+            Some(serde_json::from_str(&line)?)
+        };
+        Ok(())
+    }
+}
+
+fn merge_tables(tables: &[(u64, PathBuf)], output: &mut File) -> Result<()> {
+    // SSTable 按从旧到新的时间顺序排列。
+    let mut cursors: Vec<_> = tables
+        .iter()
+        .map(|(_, path)| TableCursor::open(path))
+        .collect::<Result<_>>()?;
+
+    // 多路归并：每次选所有当前记录中最小的 key，并将具有该 key 的游标向前移动。
+    while let Some(key) = cursors
+        .iter()
+        .filter_map(|cursor| cursor.current.as_ref().map(|(key, _)| key))
+        .min()
+        .cloned()
+    {
+        let mut latest = None;
+        for cursor in &mut cursors {
+            if cursor
+                .current
+                .as_ref()
+                .is_some_and(|(current_key, _)| current_key == &key)
+            {
+                // 后出现的是更新的表，覆盖旧值。None 形式的 tombstone 也要保留。
+                latest = cursor.current.take();
+                cursor.advance()?;
+            }
+        }
+        if let Some(row) = latest {
+            serde_json::to_writer(&mut *output, &row)?;
+            output.write_all(b"\n")?;
+        }
+    }
+    Ok(())
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
@@ -223,6 +283,10 @@ fn main() -> Result<()> {
                     engine.mem.len(),
                     engine.sstables.len()
                 );
+                println!("WAL: {} bytes", engine.wal.metadata()?.len());
+                for (id, path) in &engine.sstables {
+                    println!("  SSTable {id}: {} bytes", fs::metadata(path)?.len());
+                }
             }
             (Some("quit"), None, None) => break,
             (Some(""), None, None) => {}

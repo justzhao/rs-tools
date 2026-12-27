@@ -579,9 +579,7 @@ version = "0.1.0"
 dependencies = [
  "percent-encoding",
  "pulldown-cmark",
- "rayon",
  "reqwest",
- "walkdir",
 ]
 
 [[package]]
@@ -822,6 +820,9 @@ name = "rate-limited-proxy"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "reqwest",
  "tokio",
 ]

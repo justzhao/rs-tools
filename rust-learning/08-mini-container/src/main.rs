@@ -61,7 +61,7 @@ mod linux {
             args = vec![
                 "/bin/sh".into(),
                 "-c".into(),
-                "hostname; echo PID=$$; ps -o pid,ppid,comm".into(),
+                "echo '子进程:'; hostname; echo PID=$$; for ns in uts pid mnt ipc; do printf '%s: ' \"$ns\"; readlink \"/proc/self/ns/$ns\"; done; cat /proc/self/cgroup; ps -o pid,ppid,comm".into(),
             ];
         }
         if !std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
@@ -69,6 +69,16 @@ mod linux {
         }
 
         let group = Cgroup::create()?;
+        println!("隔离前的 namespace ID:");
+        for name in ["uts", "pid", "mnt", "ipc"] {
+            let namespace = fs::read_link(format!("/proc/self/ns/{name}"))?;
+            println!("  {name}: {}", namespace.display());
+        }
+        println!(
+            "cgroup 限制: memory.max={} bytes, pids.max={}",
+            fs::read_to_string(group.path.join("memory.max"))?.trim(),
+            fs::read_to_string(group.path.join("pids.max"))?.trim()
+        );
 
         // unshare 创建新的 UTS、mount、IPC namespace。
         // CLONE_NEWPID 会让下一次创建的子进程处于新 PID namespace，成为 PID 1。
@@ -94,7 +104,8 @@ mod linux {
         let mut command = Command::new(&args[0]);
         command.args(&args[1..]);
 
-        // 在 fork 后、exec 前，让子进程加入 cgroup，并挂载新 PID namespace 的 procfs。
+        // Command 创建子进程后、exec 执行用户命令前，子进程加入 cgroup，
+        // 再挂载新 PID namespace 的 procfs。写入 cgroup.procs 的 0 表示当前进程。
         // pre_exec 内只调用系统调用，避免使用需要分配内存的 Rust API。
         unsafe {
             command.pre_exec(move || {

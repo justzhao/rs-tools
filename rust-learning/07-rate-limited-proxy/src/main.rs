@@ -1,19 +1,24 @@
-use axum::body::{to_bytes, Body};
+use axum::body::{to_bytes, Body, Bytes};
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap, HeaderName, Method, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
+use http_body_util::{BodyExt, Full};
+use hyper::client::conn::http1::{self, SendRequest};
+use hyper_util::rt::TokioIo;
 use reqwest::{Client, Url};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
 const WINDOW: Duration = Duration::from_secs(10);
 const REQUESTS_PER_WINDOW: u32 = 5;
 const MAX_IN_FLIGHT: usize = 8;
 const COOLDOWN: Duration = Duration::from_secs(10);
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(3);
+const QUEUE_TIMEOUT: Duration = Duration::from_millis(200);
 const MAX_REQUEST: usize = 1024 * 1024;
 const MAX_RESPONSE: usize = 4 * 1024 * 1024;
 
@@ -22,43 +27,236 @@ struct Tenant {
     count: u32,
 }
 
-#[derive(Default)]
+enum CircuitState {
+    Closed { failures: u32 },
+    Open { until: Instant },
+    HalfOpen { until: Instant },
+}
+
 struct CircuitBreaker {
-    failures: u32,
-    open_until: Option<Instant>,
+    state: CircuitState,
+    generation: u64,
 }
 
 impl CircuitBreaker {
-    fn allows_request(&mut self) -> bool {
-        match self.open_until {
-            Some(until) if Instant::now() < until => false,
-            Some(_) => {
-                self.open_until = None;
-                self.failures = 0;
-                true
-            }
-            None => true,
+    fn new() -> Self {
+        Self {
+            state: CircuitState::Closed { failures: 0 },
+            generation: 0,
         }
     }
 
-    fn record(&mut self, failed: bool) {
-        if failed {
-            self.failures += 1;
-            if self.failures >= 3 {
-                self.open_until = Some(Instant::now() + COOLDOWN);
+    fn admit(&mut self) -> Option<u64> {
+        match self.state {
+            CircuitState::Closed { .. } => Some(self.generation),
+            CircuitState::Open { until } | CircuitState::HalfOpen { until }
+                if Instant::now() >= until =>
+            {
+                // 冷却结束后只允许一个探测请求。探测被取消后也可在超时后再试。
+                self.generation += 1;
+                self.state = CircuitState::HalfOpen {
+                    until: Instant::now() + UPSTREAM_TIMEOUT,
+                };
+                println!("circuit: HalfOpen (probe)");
+                Some(self.generation)
             }
-        } else {
-            self.failures = 0;
+            _ => None,
         }
+    }
+
+    fn record(&mut self, generation: u64, failed: bool) {
+        // 旧一代并发请求的迟到结果不能改变新的熔断状态。
+        if generation != self.generation {
+            return;
+        }
+        match self.state {
+            CircuitState::Closed { failures } => {
+                let failures = if failed { failures + 1 } else { 0 };
+                if failures >= 3 {
+                    self.open();
+                } else {
+                    self.state = CircuitState::Closed { failures };
+                }
+            }
+            CircuitState::HalfOpen { .. } => {
+                if failed {
+                    self.open();
+                } else {
+                    self.generation += 1;
+                    self.state = CircuitState::Closed { failures: 0 };
+                    println!("circuit: Closed");
+                }
+            }
+            CircuitState::Open { .. } => {}
+        }
+    }
+
+    fn open(&mut self) {
+        self.generation += 1;
+        self.state = CircuitState::Open {
+            until: Instant::now() + COOLDOWN,
+        };
+        println!("circuit: Open");
     }
 }
 
 struct AppState {
-    upstream: String,
-    client: Client,
+    upstream: Upstream,
     tenants: Mutex<HashMap<String, Tenant>>,
     breaker: Mutex<CircuitBreaker>,
     permits: Semaphore,
+}
+
+type ForwardResult = Result<Response, (StatusCode, &'static str)>;
+type Connection = SendRequest<Full<Bytes>>;
+
+// HTTP 使用自己管理的连接池，Hyper 仅负责单条连接上的 HTTP 协议编解码。
+// HTTPS 保留通用客户端，交给 TLS 实现处理证书和加密传输。
+enum Upstream {
+    Http(HttpPool),
+    Https { origin: String, client: Client },
+}
+
+impl Upstream {
+    fn new(url: &Url) -> Result<Self, Box<dyn std::error::Error>> {
+        let origin = url.as_str().trim_end_matches('/').to_owned();
+        if url.scheme() == "http" {
+            let authority = origin
+                .strip_prefix("http://")
+                .ok_or("invalid HTTP origin")?;
+            let host = url
+                .host_str()
+                .ok_or("missing host")?
+                .trim_matches(['[', ']']);
+            let port = url.port_or_known_default().ok_or("missing port")?;
+            Ok(Self::Http(HttpPool {
+                host: host.to_owned(),
+                port,
+                authority: HeaderValue::from_str(authority)?,
+                idle: Mutex::new(Vec::new()),
+            }))
+        } else {
+            let client = Client::builder()
+                .connect_timeout(Duration::from_secs(2))
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?;
+            Ok(Self::Https { origin, client })
+        }
+    }
+
+    async fn forward(
+        &self,
+        method: Method,
+        target: &str,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> ForwardResult {
+        match self {
+            Self::Http(pool) => pool.forward(method, target, headers, body).await,
+            Self::Https { origin, client } => {
+                let url = format!("{origin}{target}");
+                forward_https(client, method, &url, headers, body).await
+            }
+        }
+    }
+}
+
+struct HttpPool {
+    host: String,
+    port: u16,
+    authority: HeaderValue,
+    // 连接的发送端是独占的。取出时移出 Vec，归还时重新放回。
+    idle: Mutex<Vec<Connection>>,
+}
+
+impl HttpPool {
+    async fn checkout(&self) -> Result<Connection, (StatusCode, &'static str)> {
+        loop {
+            // MutexGuard 的生命周期在 await 前结束，避免持锁等待网络。
+            let idle = self.idle.lock().unwrap().pop();
+            let Some(mut connection) = idle else { break };
+            if connection.ready().await.is_ok() {
+                println!("pool: reuse TCP connection");
+                return Ok(connection);
+            }
+            println!("pool: discard closed connection");
+        }
+        // 空闲连接用完了，建立新的 TCP 连接并对 HTTP/1.1 进行握手。
+        let stream = TcpStream::connect((self.host.as_str(), self.port))
+            .await
+            .map_err(bad_gateway)?;
+        let (sender, connection) = http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(bad_gateway)?;
+        // connection 这个 Future 持续驱动 socket 的读写，sender 用于发送请求。
+        tokio::spawn(async move {
+            if let Err(error) = connection.await {
+                eprintln!("upstream connection: {error}");
+            }
+        });
+        println!("pool: establish TCP connection");
+        Ok(sender)
+    }
+
+    fn checkin(&self, connection: Connection) {
+        let mut idle = self.idle.lock().unwrap();
+        if !connection.is_closed() && idle.len() < MAX_IN_FLIGHT {
+            idle.push(connection);
+            println!("pool: return connection, idle={}", idle.len());
+        }
+    }
+
+    async fn forward(
+        &self,
+        method: Method,
+        target: &str,
+        mut headers: HeaderMap,
+        body: Bytes,
+    ) -> ForwardResult {
+        let mut connection = self.checkout().await?;
+        headers.insert(header::HOST, self.authority.clone());
+        let mut request = hyper::Request::builder()
+            .method(method)
+            .uri(target)
+            .body(Full::new(body))
+            .map_err(bad_gateway)?;
+        *request.headers_mut() = headers;
+
+        let response = connection
+            .send_request(request)
+            .await
+            .map_err(bad_gateway)?;
+        let status = response.status();
+        let close = response
+            .headers()
+            .get_all(header::CONNECTION)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .any(|value| value.trim().eq_ignore_ascii_case("close"));
+        let headers = forward_headers(response.headers());
+        let mut body = response.into_body();
+        let mut bytes = Vec::new();
+        // 连接复用的前提是上一条 HTTP 响应被完整读完。
+        // 读取 Frame 时只收集数据帧，失败或超限时 connection 将被直接 drop。
+        while let Some(frame) = body.frame().await {
+            if let Ok(chunk) = frame.map_err(bad_gateway)?.into_data() {
+                if chunk.len() > MAX_RESPONSE - bytes.len() {
+                    return Err((StatusCode::BAD_GATEWAY, "upstream response too large"));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+        }
+        if !close {
+            self.checkin(connection);
+        }
+        Ok(buffered_response(status, headers, bytes))
+    }
+}
+
+fn bad_gateway(error: impl std::fmt::Display) -> (StatusCode, &'static str) {
+    eprintln!("upstream: {error}");
+    (StatusCode::BAD_GATEWAY, "upstream unavailable")
 }
 
 impl AppState {
@@ -108,21 +306,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("上游地址须为 HTTP(S) origin，例如 http://127.0.0.1:9000".into());
     }
 
-    // 共享一个 Reqwest Client，内部连接池会自动复用 TCP 连接。
-    let client = Client::builder()
-        .timeout(Duration::from_secs(3))
-        .connect_timeout(Duration::from_secs(2))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
     let state = Arc::new(AppState {
-        upstream: url.as_str().trim_end_matches('/').to_owned(),
-        client,
+        upstream: Upstream::new(&url)?,
         tenants: Mutex::new(HashMap::new()),
-        breaker: Mutex::new(CircuitBreaker::default()),
+        breaker: Mutex::new(CircuitBreaker::new()),
         permits: Semaphore::new(MAX_IN_FLIGHT),
     });
     let listener = TcpListener::bind(&address).await?;
-    println!("proxy http://{address} -> {}", state.upstream);
+    println!("proxy http://{address} -> {url}");
     axum::serve(listener, Router::new().fallback(proxy).with_state(state)).await?;
     Ok(())
 }
@@ -136,11 +327,8 @@ async fn proxy(State(state): State<Arc<AppState>>, request: Request) -> Response
     if !state.allow_tenant(tenant) {
         return (StatusCode::TOO_MANY_REQUESTS, "tenant rate limit").into_response();
     }
-    if !state.breaker.lock().unwrap().allows_request() {
-        return (StatusCode::SERVICE_UNAVAILABLE, "circuit open").into_response();
-    }
-    // 信号量限制同时处理的请求数量，满载时立即返回 503。
-    let Ok(_permit) = state.permits.try_acquire() else {
+    // Semaphore 的 acquire().await 会等待容量；超出等待期限就返回 503，实现有界等待。
+    let Ok(Ok(_permit)) = tokio::time::timeout(QUEUE_TIMEOUT, state.permits.acquire()).await else {
         return (StatusCode::SERVICE_UNAVAILABLE, "proxy busy").into_response();
     };
 
@@ -152,38 +340,53 @@ async fn proxy(State(state): State<Arc<AppState>>, request: Request) -> Response
         .uri
         .path_and_query()
         .map_or("/", |value| value.as_str());
-    let url = format!("{}{target}", state.upstream);
-    let body = match tokio::time::timeout(Duration::from_secs(3), to_bytes(body, MAX_REQUEST)).await
-    {
+    let body = match tokio::time::timeout(UPSTREAM_TIMEOUT, to_bytes(body, MAX_REQUEST)).await {
         Ok(Ok(body)) => body,
         Ok(Err(_)) => return (StatusCode::PAYLOAD_TOO_LARGE, "request too large").into_response(),
         Err(_) => return (StatusCode::REQUEST_TIMEOUT, "request timeout").into_response(),
     };
 
     let headers = forward_headers(&parts.headers);
-    let result = forward(&state.client, parts.method, &url, headers, body.to_vec()).await;
+    // 在实际开始上游调用时才取得熔断令牌，避免前面的早返回占用唯一探测资格。
+    let generation = {
+        let mut breaker = state.breaker.lock().unwrap();
+        breaker.admit()
+    };
+    let Some(generation) = generation else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "circuit open").into_response();
+    };
+    // timeout 包住取连接、发请求、读完整响应的整个异步操作。
+    let result = match tokio::time::timeout(
+        UPSTREAM_TIMEOUT,
+        state.upstream.forward(parts.method, target, headers, body),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err((StatusCode::GATEWAY_TIMEOUT, "upstream timeout")),
+    };
     match result {
         Ok(response) => {
             state
                 .breaker
                 .lock()
                 .unwrap()
-                .record(response.status().is_server_error());
+                .record(generation, response.status().is_server_error());
             response
         }
         Err((status, error)) => {
-            state.breaker.lock().unwrap().record(true);
+            state.breaker.lock().unwrap().record(generation, true);
             (status, error).into_response()
         }
     }
 }
 
-async fn forward(
+async fn forward_https(
     client: &Client,
     method: Method,
     target: &str,
     headers: HeaderMap,
-    body: Vec<u8>,
+    body: Bytes,
 ) -> Result<Response, (StatusCode, &'static str)> {
     let mut upstream = client
         .request(method, target)
@@ -201,10 +404,14 @@ async fn forward(
         }
         bytes.extend_from_slice(&chunk);
     }
+    Ok(buffered_response(status, headers, bytes))
+}
+
+fn buffered_response(status: StatusCode, headers: HeaderMap, bytes: Vec<u8>) -> Response {
     let mut response = Response::new(Body::from(bytes));
     *response.status_mut() = status;
     *response.headers_mut() = headers;
-    Ok(response)
+    response
 }
 
 fn upstream_error(error: reqwest::Error) -> (StatusCode, &'static str) {
@@ -250,6 +457,9 @@ fn forward_headers(source: &HeaderMap) -> HeaderMap {
 }
 
 async fn demo(request: Request) -> Response {
+    if request.uri().path() == "/delay" {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+    }
     if request.uri().path() == "/slow" {
         tokio::time::sleep(Duration::from_secs(5)).await;
     }

@@ -2,12 +2,38 @@ use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
 use std::env;
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use walkdir::WalkDir;
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Stats {
+    bytes: u64,
+    files: u64,
+    errors: u64,
+}
+
+impl Stats {
+    // 加法满足结合律，因此分组方式不会改变最终统计结果。
+    fn merge(self, other: Self) -> Self {
+        Self {
+            bytes: self.bytes + other.bytes,
+            files: self.files + other.files,
+            errors: self.errors + other.errors,
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let root = env::args().nth(1).unwrap_or_else(|| ".".to_owned());
+    let mut args = env::args().skip(1).peekable();
+    let compare = args.peek().is_some_and(|arg| arg == "--compare");
+    if compare {
+        args.next();
+    }
+    let root = args.next().unwrap_or_else(|| ".".to_owned());
     let mut paths = Vec::new();
     let mut scan_errors = 0;
+    let scan_start = Instant::now();
 
     // 不跟随符号链接，避免目录环。
     for entry in WalkDir::new(&root) {
@@ -21,36 +47,90 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    println!("目录遍历耗时: {:?}", scan_start.elapsed());
+    let (stats, read_failed) = if compare {
+        let (serial, serial_time) = summarize(&paths, false)?;
+        let (parallel, parallel_time) = summarize(&paths, true)?;
+        println!("串行: {serial_time:?}，统计: {serial:?}");
+        println!("并行: {parallel_time:?}，统计: {parallel:?}");
+        if !parallel_time.is_zero() {
+            println!(
+                "串行/并行耗时比: {:.2}x",
+                serial_time.as_secs_f64() / parallel_time.as_secs_f64()
+            );
+        }
+        if serial != parallel {
+            eprintln!("两次统计结果不同，目录可能在统计期间发生了变化");
+        }
+        (parallel, serial.errors > 0 || parallel.errors > 0)
+    } else {
+        let (parallel, elapsed) = summarize(&paths, true)?;
+        println!("并行统计耗时: {elapsed:?}");
+        (parallel, parallel.errors > 0)
+    };
+    print_stats(&root, stats, scan_errors);
+    if read_failed || scan_errors > 0 {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn summarize(
+    paths: &[PathBuf],
+    parallel: bool,
+) -> Result<(Stats, Duration), Box<dyn std::error::Error>> {
     let progress = ProgressBar::new(paths.len() as u64);
     progress.set_style(ProgressStyle::with_template(
         "{spinner:.green} [{bar:40.cyan/blue}] {pos}/{len} {elapsed_precise}",
     )?);
+    let start = Instant::now();
 
-    // 并行读取文件元数据，每个线程产生局部统计，再通过 reduce 汇总。
-    let (bytes, count, errors) = paths
-        .par_iter()
-        .map(|path| {
-            let result = match fs::metadata(path) {
-                Ok(metadata) => (metadata.len(), 1u64, 0u64),
-                Err(error) => {
-                    progress.println(format!("{}: {error}", path.display()));
-                    (0, 0, 1)
-                }
-            };
-            progress.inc(1);
-            result
-        })
-        .reduce(|| (0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
+    let measure = |path: &PathBuf| {
+        let stats = file_stats(path, &progress);
+        progress.inc(1);
+        stats
+    };
+    let stats = if parallel {
+        println!("Rayon 工作线程数: {}", rayon::current_num_threads());
+        // map 将每个文件转换为局部统计，reduce 在不同线程的局部结果间做合并。
+        paths
+            .par_iter()
+            .map(measure)
+            .reduce(Stats::default, Stats::merge)
+    } else {
+        // 使用相同的 map 与 merge，串行的 fold 从左到右积累。
+        paths
+            .iter()
+            .map(measure)
+            .fold(Stats::default(), Stats::merge)
+    };
+    let elapsed = start.elapsed();
     progress.finish_and_clear();
+    Ok((stats, elapsed))
+}
 
-    println!("目录: {root}");
-    println!("文件: {count}");
-    println!("大小: {} ({bytes} bytes)", human_size(bytes));
-    println!("错误: {}", errors + scan_errors);
-    if errors + scan_errors > 0 {
-        std::process::exit(1);
+fn file_stats(path: &Path, progress: &ProgressBar) -> Stats {
+    match fs::metadata(path) {
+        Ok(metadata) => Stats {
+            bytes: metadata.len(),
+            files: 1,
+            errors: 0,
+        },
+        Err(error) => {
+            progress.println(format!("{}: {error}", path.display()));
+            Stats {
+                errors: 1,
+                ..Stats::default()
+            }
+        }
     }
-    Ok(())
+}
+
+fn print_stats(root: &str, stats: Stats, scan_errors: u64) {
+    println!("目录: {root}");
+    println!("文件: {}", stats.files);
+    println!("大小: {} ({} bytes)", human_size(stats.bytes), stats.bytes);
+    println!("错误: {}", stats.errors + scan_errors);
 }
 
 fn human_size(bytes: u64) -> String {

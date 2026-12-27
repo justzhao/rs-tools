@@ -13,12 +13,38 @@ struct Entry {
 
 type Cache = Arc<Mutex<HashMap<Vec<u8>, Entry>>>;
 
+// RESP 响应的四种类型。数据操作只返回类型化结果，协议编码统一在 write_to 中完成。
+enum Reply {
+    Simple(&'static str),
+    Error(&'static str),
+    Integer(i64),
+    Bulk(Option<Vec<u8>>),
+}
+
+impl Reply {
+    fn write_to(&self, writer: &mut impl Write) -> io::Result<()> {
+        match self {
+            Self::Simple(text) => write!(writer, "+{text}\r\n"),
+            Self::Error(text) => write!(writer, "-ERR {text}\r\n"),
+            Self::Integer(value) => write!(writer, ":{value}\r\n"),
+            Self::Bulk(None) => writer.write_all(b"$-1\r\n"),
+            Self::Bulk(Some(value)) => {
+                // Bulk String 的长度是字节数，因此能承载中文、空字节等二进制数据。
+                write!(writer, "${}\r\n", value.len())?;
+                writer.write_all(value)?;
+                writer.write_all(b"\r\n")
+            }
+        }
+    }
+}
+
 fn main() -> io::Result<()> {
     let address = env::args()
         .nth(1)
         .unwrap_or_else(|| "127.0.0.1:6380".to_string());
     let listener = TcpListener::bind(&address)?;
     let cache = Cache::default();
+    // 主动过期：后台线程定期扫描，回收不再被访问的过期键。
     let cleaner = Arc::clone(&cache);
     thread::spawn(move || loop {
         thread::sleep(Duration::from_secs(1));
@@ -60,18 +86,19 @@ fn handle(stream: TcpStream, cache: Cache) -> io::Result<()> {
             Ok(Some(command)) => command,
             Ok(None) => return Ok(()),
             Err(error) => {
-                reader
-                    .get_mut()
-                    .write_all(b"-ERR invalid RESP request\r\n")?;
+                Reply::Error("invalid RESP request").write_to(reader.get_mut())?;
                 return Err(error);
             }
         };
         let quit = command
             .first()
             .is_some_and(|name| name.eq_ignore_ascii_case(b"QUIT"));
-        // 只在读写 HashMap 时持锁，发送网络响应前释放锁。
-        let response = execute(&command, &mut cache.lock().unwrap());
-        reader.get_mut().write_all(&response)?;
+        // MutexGuard 在块末尾 drop，网络写入时其他客户端仍可操作 HashMap。
+        let response = {
+            let mut data = cache.lock().unwrap();
+            execute(&command, &mut data)
+        };
+        response.write_to(reader.get_mut())?;
         if quit {
             return Ok(());
         }
@@ -145,22 +172,7 @@ fn seconds(bytes: &[u8]) -> Option<u64> {
     std::str::from_utf8(bytes).ok()?.parse().ok()
 }
 
-fn integer(value: i64) -> Vec<u8> {
-    format!(":{value}\r\n").into_bytes()
-}
-
-fn bulk(value: Option<&[u8]>) -> Vec<u8> {
-    match value {
-        Some(value) => {
-            let mut response = format!("{}{}\r\n", '$', value.len()).into_bytes();
-            response.extend_from_slice(value);
-            response.extend_from_slice(b"\r\n");
-            response
-        }
-        None => b"$-1\r\n".to_vec(),
-    }
-}
-
+// 惰性过期：访问键之前先检查过期时间，即使后台扫描还没运行也不会读到旧值。
 fn get_live<'a>(data: &'a mut HashMap<Vec<u8>, Entry>, key: &[u8]) -> Option<&'a mut Entry> {
     if data.get(key).is_some_and(is_expired) {
         data.remove(key);
@@ -168,21 +180,22 @@ fn get_live<'a>(data: &'a mut HashMap<Vec<u8>, Entry>, key: &[u8]) -> Option<&'a
     data.get_mut(key)
 }
 
-fn execute(args: &[Vec<u8>], data: &mut HashMap<Vec<u8>, Entry>) -> Vec<u8> {
+fn execute(args: &[Vec<u8>], data: &mut HashMap<Vec<u8>, Entry>) -> Reply {
     let Some(command) = args.first() else {
-        return b"-ERR empty command\r\n".to_vec();
+        return Reply::Error("empty command");
     };
     let command = command.to_ascii_uppercase();
-    let ok = b"+OK\r\n".to_vec();
-    let invalid_args = b"-ERR wrong number of arguments or invalid option\r\n".to_vec();
+    let ok = Reply::Simple("OK");
+    let invalid_args = Reply::Error("wrong number of arguments or invalid option");
 
     match (command.as_slice(), args) {
-        (b"PING", [_]) => b"+PONG\r\n".to_vec(),
-        (b"PING" | b"ECHO", [_, value]) => bulk(Some(value)),
+        (b"PING", [_]) => Reply::Simple("PONG"),
+        (b"PING" | b"ECHO", [_, value]) => Reply::Bulk(Some(value.clone())),
         (b"QUIT", [_]) => ok,
         (b"CLIENT", [_, option, ..]) if option.eq_ignore_ascii_case(b"SETINFO") => ok,
         (b"SELECT", [_, index]) if index.as_slice() == b"0" => ok,
-        (b"GET", [_, key]) => bulk(get_live(data, key).map(|entry| entry.value.as_slice())),
+        // 返回拥有所有权的 Vec，保证响应可以在释放 HashMap 锁后发送。
+        (b"GET", [_, key]) => Reply::Bulk(get_live(data, key).map(|entry| entry.value.clone())),
         (b"SET", [_, key, value]) => {
             data.insert(
                 key.clone(),
@@ -217,7 +230,7 @@ fn execute(args: &[Vec<u8>], data: &mut HashMap<Vec<u8>, Entry>) -> Vec<u8> {
                     removed += 1;
                 }
             }
-            integer(removed)
+            Reply::Integer(removed)
         }
         (b"EXPIRE", [_, key, ttl]) => {
             let Some(ttl) = seconds(ttl) else {
@@ -228,23 +241,25 @@ fn execute(args: &[Vec<u8>], data: &mut HashMap<Vec<u8>, Entry>) -> Vec<u8> {
             };
             if let Some(entry) = get_live(data, key) {
                 entry.expires = Some(expires);
-                integer(1)
+                Reply::Integer(1)
             } else {
-                integer(0)
+                Reply::Integer(0)
             }
         }
         (b"TTL", [_, key]) => match get_live(data, key) {
-            None => integer(-2),
-            Some(Entry { expires: None, .. }) => integer(-1),
+            None => Reply::Integer(-2),
+            Some(Entry { expires: None, .. }) => Reply::Integer(-1),
             Some(Entry {
                 expires: Some(expires),
                 ..
-            }) => integer(expires.saturating_duration_since(Instant::now()).as_secs() as i64),
+            }) => {
+                Reply::Integer(expires.saturating_duration_since(Instant::now()).as_secs() as i64)
+            }
         },
         (
             b"PING" | b"ECHO" | b"GET" | b"SET" | b"DEL" | b"EXPIRE" | b"TTL" | b"QUIT" | b"SELECT",
             _,
         ) => invalid_args,
-        _ => b"-ERR unknown command\r\n".to_vec(),
+        _ => Reply::Error("unknown command"),
     }
 }

@@ -8,12 +8,15 @@ use std::thread;
 use std::time::Duration;
 
 fn main() -> io::Result<()> {
-    let root = env::args()
-        .nth(1)
+    let mut args = env::args().skip(1).peekable();
+    let buffered = args.peek().is_some_and(|arg| arg == "--buffered");
+    if buffered {
+        args.next();
+    }
+    let root = args
+        .next()
         .unwrap_or_else(|| format!("{}/public", env!("CARGO_MANIFEST_DIR")));
-    let address = env::args()
-        .nth(2)
-        .unwrap_or_else(|| "127.0.0.1:8080".to_string());
+    let address = args.next().unwrap_or_else(|| "127.0.0.1:8080".to_string());
     let root = fs::canonicalize(root)?;
     if !root.is_dir() {
         return Err(io::Error::new(
@@ -29,7 +32,7 @@ fn main() -> io::Result<()> {
             Ok(stream) => {
                 let root = root.clone();
                 thread::spawn(move || {
-                    if let Err(error) = handle(stream, &root) {
+                    if let Err(error) = handle(stream, &root, buffered) {
                         eprintln!("{error}");
                     }
                 });
@@ -40,40 +43,41 @@ fn main() -> io::Result<()> {
     Ok(())
 }
 
-fn handle(mut stream: TcpStream, root: &Path) -> io::Result<()> {
+fn handle(mut stream: TcpStream, root: &Path, buffered: bool) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
 
     // TCP 没有消息边界，需要持续读取，直到 HTTP 头部结束。
     let mut request = Vec::new();
     let mut buffer = [0; 1024];
-    while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+    let header_end = loop {
+        if let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+            if end + 4 > 8192 {
+                return error_response(&mut stream, "431 Request Header Fields Too Large", false);
+            }
+            break end;
+        }
+        if request.len() >= 8192 {
+            return error_response(&mut stream, "431 Request Header Fields Too Large", false);
+        }
         let count = stream.read(&mut buffer)?;
         if count == 0 {
             return Ok(());
         }
         request.extend_from_slice(&buffer[..count]);
-        if request.len() > 8192 {
-            return error_response(&mut stream, "431 Request Header Fields Too Large", false);
-        }
-    }
+    };
 
-    let first_line = request
-        .split(|&byte| byte == b'\n')
-        .next()
-        .unwrap_or_default();
-    let Ok(first_line) = std::str::from_utf8(first_line) else {
+    let Ok(request) = parse_request(&request[..header_end]) else {
         return error_response(&mut stream, "400 Bad Request", false);
     };
-    let mut parts = first_line.split_whitespace();
-    let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next())
-    else {
-        return error_response(&mut stream, "400 Bad Request", false);
-    };
+    let method = request.method;
+    let target = request.target;
     let head = method == "HEAD";
-    if parts.next().is_some() || !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
-        return error_response(&mut stream, "400 Bad Request", head);
-    }
+    println!(
+        "{method} {target} {} ({} headers)",
+        request.version,
+        request.headers.len()
+    );
     if method != "GET" && !head {
         return error_response(&mut stream, "405 Method Not Allowed", false);
     }
@@ -123,7 +127,75 @@ fn handle(mut stream: TcpStream, root: &Path) -> io::Result<()> {
     };
     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n")?;
     if !head {
-        send_file(&mut file, &mut stream, length)?;
+        if buffered {
+            println!("发送 {length} bytes：用户态缓冲区");
+            send_buffered(&mut file, &mut stream, length)?;
+        } else {
+            send_file(&mut file, &mut stream, length)?;
+        }
+    }
+    Ok(())
+}
+
+// 各字段都是借用自 TCP 接收缓冲区的切片。
+struct Request<'a> {
+    method: &'a str,
+    target: &'a str,
+    version: &'a str,
+    headers: Vec<(&'a str, &'a str)>,
+}
+
+fn parse_request(bytes: &[u8]) -> Result<Request<'_>, ()> {
+    let text = std::str::from_utf8(bytes).map_err(|_| ())?;
+    let mut lines = text.split("\r\n");
+    let mut words = lines.next().ok_or(())?.split_whitespace();
+    let method = words.next().ok_or(())?;
+    let target = words.next().ok_or(())?;
+    let version = words.next().ok_or(())?;
+    if words.next().is_some() || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+        return Err(());
+    }
+
+    let mut headers = Vec::new();
+    let mut host_count = 0;
+    for line in lines {
+        // 每行由 header-name、冒号和 header-value 组成。
+        let (name, value) = line.split_once(':').ok_or(())?;
+        if name.is_empty() || name.bytes().any(|byte| !byte.is_ascii_graphic()) {
+            return Err(());
+        }
+        let value = value.trim();
+        if name.eq_ignore_ascii_case("Host") {
+            if value.is_empty() {
+                return Err(());
+            }
+            host_count += 1;
+        }
+        headers.push((name, value));
+    }
+    if version == "HTTP/1.1" && host_count != 1 {
+        return Err(());
+    }
+    Ok(Request {
+        method,
+        target,
+        version,
+        headers,
+    })
+}
+
+// 传统传输：read 把数据从内核交给用户态缓冲区，write_all 再交还给 socket。
+fn send_buffered(file: &mut File, stream: &mut TcpStream, mut remaining: u64) -> io::Result<()> {
+    let mut buffer = [0u8; 16 * 1024];
+    while remaining > 0 {
+        let limit = remaining.min(buffer.len() as u64) as usize;
+        let count = file.read(&mut buffer[..limit])?;
+        if count == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "文件被截断"));
+        }
+        // write 可能只写出部分字节，write_all 会一直写完该切片。
+        stream.write_all(&buffer[..count])?;
+        remaining -= count as u64;
     }
     Ok(())
 }
@@ -132,6 +204,7 @@ fn handle(mut stream: TcpStream, root: &Path) -> io::Result<()> {
 #[cfg(target_os = "linux")]
 fn send_file(file: &mut File, stream: &mut TcpStream, mut remaining: u64) -> io::Result<()> {
     use std::os::fd::AsRawFd;
+    println!("发送 {remaining} bytes：Linux sendfile");
     while remaining > 0 {
         let count = remaining.min(1024 * 1024) as usize;
         let sent = unsafe {
@@ -148,8 +221,8 @@ fn send_file(file: &mut File, stream: &mut TcpStream, mut remaining: u64) -> io:
                 continue;
             }
             if matches!(error.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) {
-                io::copy(&mut file.take(remaining), stream)?;
-                return Ok(());
+                println!("sendfile 不可用，切换到用户态缓冲区: {error}");
+                return send_buffered(file, stream, remaining);
             }
             return Err(error);
         }
@@ -161,11 +234,54 @@ fn send_file(file: &mut File, stream: &mut TcpStream, mut remaining: u64) -> io:
     Ok(())
 }
 
-// macOS 等平台使用标准库的流式拷贝。
-#[cfg(not(target_os = "linux"))]
+// macOS 的 sendfile 使用输入文件偏移与 in/out 长度参数，签名与 Linux 不同。
+#[cfg(target_os = "macos")]
 fn send_file(file: &mut File, stream: &mut TcpStream, length: u64) -> io::Result<()> {
-    io::copy(&mut file.take(length), stream)?;
+    use std::io::{Seek, SeekFrom};
+    use std::os::fd::AsRawFd;
+    let mut offset = 0u64;
+    println!("发送 {length} bytes：macOS sendfile");
+    while offset < length {
+        let mut sent = (length - offset).min(1024 * 1024) as libc::off_t;
+        let result = unsafe {
+            libc::sendfile(
+                file.as_raw_fd(),
+                stream.as_raw_fd(),
+                offset as libc::off_t,
+                &mut sent,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        // 即使系统调用返回错误，长度参数也可能报告已经成功发送的部分。
+        offset += sent.max(0) as u64;
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted
+                || (error.kind() == io::ErrorKind::WouldBlock && sent > 0)
+            {
+                continue;
+            }
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
+            ) {
+                println!("sendfile 不可用，切换到用户态缓冲区: {error}");
+                file.seek(SeekFrom::Start(offset))?;
+                return send_buffered(file, stream, length - offset);
+            }
+            return Err(error);
+        }
+        if sent == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "文件被截断"));
+        }
+    }
     Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn send_file(file: &mut File, stream: &mut TcpStream, length: u64) -> io::Result<()> {
+    send_buffered(file, stream, length)
 }
 
 fn error_response(stream: &mut TcpStream, status: &str, head: bool) -> io::Result<()> {
