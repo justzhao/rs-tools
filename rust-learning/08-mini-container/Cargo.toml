@@ -1,0 +1,8 @@
+[package]
+name = "mini-container"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

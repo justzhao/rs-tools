@@ -1,0 +1,12 @@
+[workspace]
+resolver = "3"
+members = [
+    "rust-learning/01-mini-grep",
+    "rust-learning/02-link-checker",
+    "rust-learning/03-dir-size",
+    "rust-learning/04-static-http",
+    "rust-learning/05-ttl-cache",
+    "rust-learning/06-mini-lsm",
+    "rust-learning/07-rate-limited-proxy",
+    "rust-learning/08-mini-container",
+]

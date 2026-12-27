@@ -1,0 +1,9 @@
+[package]
+name = "mini-lsm"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+
+[dependencies]
+serde_json = "1"
+fs2 = "0.4"

@@ -1,0 +1,4 @@
+Rust is a systems programming language.
+Learning Rust through small projects.
+rust has powerful iterators.
+Hello world.
