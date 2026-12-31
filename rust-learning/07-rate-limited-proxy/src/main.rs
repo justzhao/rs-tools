@@ -372,7 +372,7 @@ async fn proxy(State(state): State<Arc<AppState>>, request: Request) -> Response
         return (StatusCode::SERVICE_UNAVAILABLE, "circuit open").into_response();
     };
     // timeout 包住取连接、发请求、读完整响应的整个异步操作。
-    let result = match tokio::time::timeout(
+    let result: Result<hyper::Response<Body>, (StatusCode, &str)> = match tokio::time::timeout(
         UPSTREAM_TIMEOUT,
         state.upstream.forward(parts.method, target, headers, body),
     )

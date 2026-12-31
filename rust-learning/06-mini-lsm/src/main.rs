@@ -14,7 +14,7 @@
 use fs2::FileExt;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -60,10 +60,11 @@ impl Engine {
         sstables.sort_by_key(|(id, _)| *id);
         let next_id = sstables.last().map_or(1, |(id, _)| id + 1);
         let wal_path = dir.join("wal.log");
-        let wal = OpenOptions::new()
+        // Windows 上 append 句柄没有 FILE_WRITE_DATA，后续 set_len 会报拒绝访问。
+        let mut wal: File = OpenOptions::new()
             .create(true)
             .read(true)
-            .append(true)
+            .write(true)
             .open(&wal_path)?;
 
         // 恢复 WAL 中已完整写入的记录，截掉崩溃时可能留下的半行。
@@ -80,6 +81,7 @@ impl Engine {
             complete_bytes += line.len() as u64;
         }
         wal.set_len(complete_bytes)?;
+        wal.seek(SeekFrom::End(0))?;
         wal.sync_all()?;
         sync_dir(dir)?;
         Ok(Self {
@@ -137,6 +139,7 @@ impl Engine {
             self.next_id += 1;
             // SSTable 完整落盘后才能清理 WAL。
             self.wal.set_len(0)?;
+            self.wal.seek(SeekFrom::Start(0))?;
             self.wal.sync_all()?;
             self.mem.clear();
             println!("flushed SSTable {id}");

@@ -50,7 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    let pattern = if ignore_case && !use_regex {
+    let pattern: String = if ignore_case && !use_regex {
         pattern.to_lowercase()
     } else {
         pattern

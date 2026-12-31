@@ -7,25 +7,37 @@
 //! - 文件路径：百分号解码、路径组件与 canonicalize 用于避免读取站点根目录之外的文件。
 //! - 文件传输：read/write_all 经用户态缓冲区传输，Linux/macOS sendfile 在内核中发送文件。
 //! - 线程和 I/O：每个连接独立处理，考虑部分写入、文件截断及读取超时。
+//! - 异步运行时：默认用 Tokio 在少量线程上并发处理连接，`--threads` 切回一连接一线程。
 //!
 //! 建议阅读顺序：handle → parse_request → send_buffered → send_file。
 //! 运行 demo_static_http，比较两种传输方式，并单步查看实际 HTTP 请求和响应字节。
+//! //cargo run -p static-http -- rust-learning\04-static-http\public
+//! 
 
 use percent_encoding::percent_decode_str;
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::thread;
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener as AsyncTcpListener, TcpStream as AsyncTcpStream};
 
 const PUBLIC_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/public");
+const IO_TIMEOUT: Duration = Duration::from_secs(3600);
 
 fn main() -> io::Result<()> {
-    let mut args = env::args().skip(1).peekable();
-    let buffered = args.peek().is_some_and(|arg| arg == "--buffered");
-    if buffered {
+    let mut args: std::iter::Peekable<std::iter::Skip<env::Args>> = env::args().skip(1).peekable();
+    let mut buffered = false;
+    let mut use_threads = false;
+    while let Some(flag) = args.peek() {
+        match flag.as_str() {
+            "--buffered" => buffered = true,
+            "--threads" => use_threads = true,
+            _ => break,
+        }
         args.next();
     }
     let root = args.next().unwrap_or_else(|| PUBLIC_DIR.to_owned());
@@ -37,8 +49,21 @@ fn main() -> io::Result<()> {
             "根路径必须是目录",
         ));
     }
+
+    if use_threads {
+        serve_threads(root, address, buffered)
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?
+            .block_on(serve_async(root, address, buffered))
+    }
+}
+
+fn serve_threads(root: PathBuf, address: String, buffered: bool) -> io::Result<()> {
     let listener = TcpListener::bind(&address)?;
     println!("http://{address} -> {}", root.display());
+    println!("并发模式：一连接一线程");
 
     for stream in listener.incoming() {
         match stream {
@@ -56,9 +81,49 @@ fn main() -> io::Result<()> {
     Ok(())
 }
 
-fn handle(mut stream: TcpStream, root: &Path, buffered: bool) -> io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+async fn serve_async(root: PathBuf, address: String, buffered: bool) -> io::Result<()> {
+    let listener = AsyncTcpListener::bind(&address).await?;
+    println!("http://{address} -> {}", root.display());
+    println!("并发模式：Tokio 异步运行时");
+
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                let root = root.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = handle_async(stream, &root, buffered).await {
+                        eprintln!("{error}");
+                    }
+                });
+            }
+            Err(error) => eprintln!("{error}"),
+        }
+    }
+}
+
+fn is_client_disconnect(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    ) || matches!(error.raw_os_error(), Some(10054 | 10053 | 10058))
+}
+
+fn handle(stream: TcpStream, root: &Path, buffered: bool) -> io::Result<()> {
+    match handle_request(stream, root, buffered) {
+        Err(error) if is_client_disconnect(&error) => {
+            // 浏览器或 curl 提前断开时，结束当前连接即可，不影响调试进程继续运行。
+            println!("客户端已断开，忽略该连接");
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+fn handle_request(mut stream: TcpStream, root: &Path, buffered: bool) -> io::Result<()> {
+    stream.set_read_timeout(Some(IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(IO_TIMEOUT))?;
 
     // TCP 没有消息边界，需要持续读取，直到 HTTP 头部结束。
     let mut request = Vec::new();
@@ -93,7 +158,7 @@ fn handle(mut stream: TcpStream, root: &Path, buffered: bool) -> io::Result<()> 
     );
     if method != "GET" && !head {
         return error_response(&mut stream, "405 Method Not Allowed", false);
-    }
+    }            
 
     let raw_path = target.split('?').next().unwrap_or_default();
     let Ok(decoded) = percent_decode_str(raw_path).decode_utf8() else {
@@ -101,7 +166,7 @@ fn handle(mut stream: TcpStream, root: &Path, buffered: bool) -> io::Result<()> 
     };
     let Some(relative) = decoded.strip_prefix('/') else {
         return error_response(&mut stream, "400 Bad Request", head);
-    };
+    }; 
     if Path::new(relative)
         .components()
         .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
@@ -305,6 +370,169 @@ fn error_response(stream: &mut TcpStream, status: &str, head: bool) -> io::Resul
     Ok(())
 }
 
+async fn handle_async(stream: AsyncTcpStream, root: &Path, buffered: bool) -> io::Result<()> {
+    match handle_request_async(stream, root, buffered).await {
+        Err(error) if is_client_disconnect(&error) => {
+            println!("客户端已断开，忽略该连接");
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+async fn handle_request_async(
+    mut stream: AsyncTcpStream,
+    root: &Path,
+    buffered: bool,
+) -> io::Result<()> {
+    let mut request = Vec::new();
+    let mut buffer = [0; 1024];
+    let header_end = loop {
+        if let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+            if end + 4 > 8192 {
+                return error_response_async(
+                    &mut stream,
+                    "431 Request Header Fields Too Large",
+                    false,
+                )
+                .await;
+            }
+            break end;
+        }
+        if request.len() >= 8192 {
+            return error_response_async(&mut stream, "431 Request Header Fields Too Large", false)
+                .await;
+        }
+        let count = timeout_io(stream.read(&mut buffer)).await?;
+        if count == 0 {
+            return Ok(());
+        }
+        request.extend_from_slice(&buffer[..count]);
+    };
+
+    let Ok(request) = parse_request(&request[..header_end]) else {
+        return error_response_async(&mut stream, "400 Bad Request", false).await;
+    };
+    let method = request.method;
+    let target = request.target;
+    let head = method == "HEAD";
+    println!(
+        "{method} {target} {} ({} headers)",
+        request.version,
+        request.headers.len()
+    );
+    if method != "GET" && !head {
+        return error_response_async(&mut stream, "405 Method Not Allowed", false).await;
+    }
+
+    let raw_path = target.split('?').next().unwrap_or_default();
+    let Ok(decoded) = percent_decode_str(raw_path).decode_utf8() else {
+        return error_response_async(&mut stream, "400 Bad Request", head).await;
+    };
+    let Some(relative) = decoded.strip_prefix('/') else {
+        return error_response_async(&mut stream, "400 Bad Request", head).await;
+    };
+    if Path::new(relative)
+        .components()
+        .any(|part| !matches!(part, Component::Normal(_) | Component::CurDir))
+        || relative.contains('\\')
+    {
+        return error_response_async(&mut stream, "403 Forbidden", head).await;
+    }
+
+    let mut path = root.join(relative);
+    if path.is_dir() {
+        path.push("index.html");
+    }
+    let Ok(path) = fs::canonicalize(path) else {
+        return error_response_async(&mut stream, "404 Not Found", head).await;
+    };
+    if !path.starts_with(root) {
+        return error_response_async(&mut stream, "403 Forbidden", head).await;
+    }
+    if !path.is_file() {
+        return error_response_async(&mut stream, "404 Not Found", head).await;
+    }
+
+    let mut file = tokio::fs::File::open(&path).await?;
+    let length = file.metadata().await?.len();
+    let mime = content_type(&path);
+    timeout_io(stream.write_all(
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    ))
+    .await?;
+    if !head {
+        if buffered {
+            println!("发送 {length} bytes：用户态缓冲区");
+        } else {
+            println!("发送 {length} bytes：Tokio 异步传输");
+        }
+        send_buffered_async(&mut file, &mut stream, length).await?;
+    }
+    Ok(())
+}
+
+fn content_type(path: &Path) -> &'static str {
+    match path.extension().and_then(|ext| ext.to_str()) {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("txt" | "md") => "text/plain; charset=utf-8",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("svg") => "image/svg+xml",
+        Some("json") => "application/json",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn send_buffered_async(
+    file: &mut tokio::fs::File,
+    stream: &mut AsyncTcpStream,
+    mut remaining: u64,
+) -> io::Result<()> {
+    let mut buffer = [0u8; 16 * 1024];
+    while remaining > 0 {
+        let limit = remaining.min(buffer.len() as u64) as usize;
+        let count = timeout_io(file.read(&mut buffer[..limit])).await?;
+        if count == 0 {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "文件被截断"));
+        }
+        timeout_io(stream.write_all(&buffer[..count])).await?;
+        remaining -= count as u64;
+    }
+    Ok(())
+}
+
+async fn error_response_async(
+    stream: &mut AsyncTcpStream,
+    status: &str,
+    head: bool,
+) -> io::Result<()> {
+    timeout_io(stream.write_all(
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            status.len()
+        )
+        .as_bytes(),
+    ))
+    .await?;
+    if !head {
+        timeout_io(stream.write_all(status.as_bytes())).await?;
+    }
+    Ok(())
+}
+
+async fn timeout_io<T>(future: impl std::future::Future<Output = io::Result<T>>) -> io::Result<T> {
+    match tokio::time::timeout(IO_TIMEOUT, future).await {
+        Ok(result) => result,
+        Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "I/O 超时")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,5 +584,34 @@ mod tests {
         );
         assert!(response.starts_with(b"HTTP/1.1 404 Not Found"));
         assert!(parse_request(b"GET / HTTP/1.1").is_err());
+    }
+
+    #[tokio::test]
+    async fn demo_static_http_async() {
+        let listener = AsyncTcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let root = fs::canonicalize(PUBLIC_DIR).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_async(stream, &root, false).await.unwrap();
+        });
+
+        let mut client = AsyncTcpStream::connect(address).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        server.await.unwrap();
+
+        let expected_body = fs::read(Path::new(PUBLIC_DIR).join("index.html")).unwrap();
+        let end = response
+            .windows(4)
+            .position(|bytes| bytes == b"\r\n\r\n")
+            .unwrap();
+        let header = std::str::from_utf8(&response[..end]).unwrap();
+        assert!(header.starts_with("HTTP/1.1 200 OK"));
+        assert_eq!(&response[end + 4..], expected_body);
     }
 }
